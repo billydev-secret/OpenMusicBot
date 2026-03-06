@@ -55,7 +55,7 @@ class JsonFormatter(logging.Formatter):
 
 
 def setup_logging(level: str = "INFO") -> None:
-    """Configure root logging with JSON output."""
+    """Configure root logging."""
 
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
@@ -63,4 +63,21 @@ def setup_logging(level: str = "INFO") -> None:
 
     handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter())
+    root_logger.addHandler(handler)
+
+
+def setup_pretty_logging(level: str = "INFO") -> None:
+    """Configure root logging with a human-readable format."""
+
+    root_logger = logging.getLogger()
+    root_logger.setLevel(level)
+    root_logger.handlers.clear()
+
+    handler = logging.StreamHandler()
+    handler.setFormatter(
+        logging.Formatter(
+            fmt="%(asctime)s %(levelname)-8s %(name)s %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S",
+        )
+    )
     root_logger.addHandler(handler)

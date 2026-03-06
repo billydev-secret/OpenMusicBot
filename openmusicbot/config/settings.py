@@ -34,6 +34,7 @@ class Settings:
     database_path: Path
     schema_path: Path
     log_level: str
+    log_format: str
     spotify_client_id: str
     spotify_client_secret: str
     spotify_redirect_uri: str
@@ -82,6 +83,7 @@ class Settings:
             database_path=database_path,
             schema_path=schema_path,
             log_level=os.getenv("LOG_LEVEL", "INFO").upper(),
+            log_format=os.getenv("LOG_FORMAT", "pretty").lower(),
             spotify_client_id=spotify_client_id or "",
             spotify_client_secret=spotify_client_secret or "",
             spotify_redirect_uri=spotify_redirect_uri or "",
@@ -98,4 +100,3 @@ class Settings:
             ),
             sync_history_max=max(10, _as_int(os.getenv("SYNC_HISTORY_MAX"), 1000)),
         )
-

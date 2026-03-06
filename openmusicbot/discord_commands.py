@@ -81,6 +81,7 @@ def _interaction_command_name(interaction: discord.Interaction) -> str | None:
 
 class MusicBot(commands.Bot):
     """Discord bot containing slash commands and message ingestion logic."""
+    SUMMARY_DELETE_SECONDS = 10.0
 
     def __init__(
         self,
@@ -229,7 +230,13 @@ class MusicBot(commands.Bot):
                 and guild_settings.post_summaries
                 and summary.has_activity()
             ):
-                await message.channel.send(summary.to_channel_message())
+                delete_after = (
+                    None if summary.error_count > 0 else self.SUMMARY_DELETE_SECONDS
+                )
+                await message.channel.send(
+                    summary.to_channel_message(),
+                    delete_after=delete_after,
+                )
             self._logger.info(
                 "Completed watched channel message processing",
                 extra={

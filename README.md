@@ -28,7 +28,7 @@ Production-oriented Discord bot for Python 3.12 that watches configured channels
   - processed Discord message IDs
   - known/added Spotify track IDs per guild playlist
 - OAuth token persistence and refresh (private playlist compatible)
-- Structured JSON logging
+- Configurable logging format (`pretty` or `json`)
 - Retry/backoff for transient API failures and rate limits
 
 ## Project Layout
@@ -43,7 +43,7 @@ Production-oriented Discord bot for Python 3.12 that watches configured channels
 - `openmusicbot/matching.py` - YouTube -> Spotify scoring logic
 - `openmusicbot/message_processor.py` - processing pipeline
 - `openmusicbot/models.py` - dataclasses and typed models
-- `openmusicbot/logging_utils.py` - structured logging setup
+- `openmusicbot/logging_utils.py` - logging setup (`pretty`/`json`)
 - `sql/schema.sql` - schema bootstrap
 - `tests/` - unit tests for parsing and matching helpers
 
@@ -75,6 +75,7 @@ cp .env .env
    - `SPOTIFY_CLIENT_SECRET`
    - `SPOTIFY_REDIRECT_URI`
    - `SPOTIFY_DEFAULT_REFRESH_TOKEN`
+   - Optional: `LOG_FORMAT=pretty` (or `json`)
 
 5. Start bot:
 

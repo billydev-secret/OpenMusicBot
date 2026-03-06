@@ -9,7 +9,7 @@ import discord
 from openmusicbot.config import Settings
 from openmusicbot.database import Database
 from openmusicbot.discord_commands import MusicBot
-from openmusicbot.logging_utils import setup_logging
+from openmusicbot.logging_utils import setup_logging, setup_pretty_logging
 from openmusicbot.message_processor import MessageProcessor
 from openmusicbot.spotify_client import SpotifyClient
 from openmusicbot.youtube_resolver import YouTubeResolver
@@ -17,7 +17,10 @@ from openmusicbot.youtube_resolver import YouTubeResolver
 
 async def run_bot() -> None:
     settings = Settings.from_env()
-    setup_logging(settings.log_level)
+    if settings.log_format == "json":
+        setup_logging(settings.log_level)
+    else:
+        setup_pretty_logging(settings.log_level)
     logger = logging.getLogger("openmusicbot.main")
     logger.info(
         "Starting bot runtime",
