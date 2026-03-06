@@ -1,0 +1,2 @@
+"""OpenMusicBot package."""
+
