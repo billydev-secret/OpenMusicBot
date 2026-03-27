@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from .config import Settings
 from .database import Database
@@ -135,6 +135,26 @@ class MusicBot(commands.Bot):
         if not self._ready_guild_sync_done:
             await self._sync_all_guild_commands()
             self._ready_guild_sync_done = True
+        if not self._ttl_cleanup_loop.is_running():
+            self._ttl_cleanup_loop.start()
+
+    @tasks.loop(minutes=15)
+    async def _ttl_cleanup_loop(self) -> None:
+        """Periodically remove expired tracks from all guilds."""
+        try:
+            guild_ids = await self._db.get_all_guild_ids()
+            for guild_id in guild_ids:
+                try:
+                    await self._processor.cleanup_expired_tracks(guild_id)
+                except Exception as exc:  # noqa: BLE001
+                    self._logger.warning(
+                        "TTL cleanup failed for guild",
+                        extra={"guild_id": guild_id, "error": str(exc)},
+                    )
+        except Exception as exc:  # noqa: BLE001
+            self._logger.exception(
+                "TTL cleanup loop error", extra={"error": str(exc)}
+            )
 
     async def on_interaction(self, interaction: discord.Interaction) -> None:
         if interaction.type is discord.InteractionType.application_command:
@@ -489,6 +509,43 @@ class MusicBot(commands.Bot):
                     f"Configured playlist ID: `{playlist_id}`",
                 )
 
+        @playlist_group.command(
+            name="ttl",
+            description="Set how long tracks stay on the playlist (hours). 0 to disable.",
+        )
+        @app_commands.describe(hours="Hours before a track is removed. 0 = never remove.")
+        @app_commands.default_permissions(manage_guild=True)
+        async def playlist_ttl(
+            interaction: discord.Interaction,
+            hours: app_commands.Range[int, 0, 8760],
+        ) -> None:
+            guild = _require_guild(interaction)
+            if guild is None:
+                await _send_response(interaction, "This command can only be used in a server.")
+                return
+            if not _is_manage_guild(interaction):
+                await _send_response(
+                    interaction, "You need Manage Server permission for this command."
+                )
+                return
+
+            await self._db.ensure_guild(guild.id, self._settings.default_post_summaries)
+            ttl_value = int(hours) if hours > 0 else None
+            await self._db.set_track_ttl(guild.id, ttl_value)
+            await self._db.add_audit_log(
+                guild.id,
+                interaction.user.id,
+                "playlist_ttl_set",
+                {"track_ttl_hours": ttl_value},
+            )
+            if ttl_value:
+                await _send_response(
+                    interaction,
+                    f"Tracks will be removed after **{ttl_value} hour(s)**.",
+                )
+            else:
+                await _send_response(interaction, "Track TTL disabled. Tracks stay forever.")
+
         self.tree.add_command(playlist_group)
 
         sync_group = app_commands.Group(
@@ -781,6 +838,9 @@ class MusicBot(commands.Bot):
             post_summaries = (
                 "On" if guild_settings and guild_settings.post_summaries else "Off"
             )
+            ttl_text = "Off"
+            if guild_settings and guild_settings.track_ttl_hours:
+                ttl_text = f"{guild_settings.track_ttl_hours}h"
             watched_list = ", ".join(f"<#{channel_id}>" for channel_id in watched) or "(none)"
 
             await _send_response(
@@ -788,6 +848,7 @@ class MusicBot(commands.Bot):
                 (
                     f"Paused: {pause_state}\n"
                     f"Summary posts: {post_summaries}\n"
+                    f"Track TTL: {ttl_text}\n"
                     f"Target playlist: {playlist_text}\n"
                     f"Watched channels: {watched_list}\n"
                     f"Processed messages: {counters['processed_messages']}\n"
@@ -796,6 +857,39 @@ class MusicBot(commands.Bot):
                 ),
                 ephemeral=False,
             )
+
+        @self.tree.command(name="help", description="Show command reference and setup notes.")
+        async def help_command(interaction: discord.Interaction) -> None:
+            help_text = (
+                "**OpenMusicBot Help**\n\n"
+                "**Admin commands (Manage Server required):**\n"
+                "- `/watch add <channel>`: Start watching a channel for links.\n"
+                "- `/watch remove <channel>`: Stop watching a channel.\n"
+                "- `/playlist set <spotify_playlist_url>`: Set target playlist.\n"
+                "- `/sync history <limit>`: Backfill watched channels.\n"
+                "- `/sync channel <channel> <limit>`: Backfill one channel.\n"
+                "- `/unmatched approve <id>`: Approve low-confidence match.\n"
+                "- `/unmatched reject <id>`: Reject low-confidence match.\n"
+                "- `/pause`: Pause automatic processing.\n"
+                "- `/resume`: Resume automatic processing.\n"
+                "- `/playlist ttl <hours>`: Set track expiry time (0 = off).\n"
+                "- `/summary set <enabled>`: Enable/disable auto summary posts.\n"
+                "- `/spotify auth_url [open_browser]`: Generate Spotify auth URL.\n"
+                "- `/spotify auth_finish <code_or_redirect_url> [state]`: Save Spotify token.\n\n"
+                "**Read-only commands:**\n"
+                "- `/watch list`\n"
+                "- `/playlist show`\n"
+                "- `/unmatched list [limit]`\n"
+                "- `/status`\n"
+                "- `/summary show`\n"
+                "- `/help`\n\n"
+                "**Common setup checks:**\n"
+                "- Bot scopes: `bot`, `applications.commands`\n"
+                "- Privileged intent: Message Content enabled\n"
+                "- Channel perms: View Channel, Read Message History, Send Messages\n"
+                "- Spotify scopes: playlist read/modify private + public\n"
+            )
+            await _send_response(interaction, help_text, ephemeral=True)
 
         summary_group = app_commands.Group(
             name="summary",

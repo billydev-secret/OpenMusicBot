@@ -138,7 +138,7 @@ class MessageProcessor:
                     continue
 
                 if link.link_type is LinkType.SPOTIFY_ALBUM:
-                    album_ids = await self._spotify.get_album_track_ids(
+                    album_ids = await self._spotify.get_public_album_track_ids(
                         guild_id, link.item_id
                     )
                     for track_id in album_ids:
@@ -151,7 +151,7 @@ class MessageProcessor:
                     continue
 
                 if link.link_type is LinkType.SPOTIFY_PLAYLIST:
-                    playlist_ids = await self._spotify.get_playlist_track_ids(
+                    playlist_ids = await self._spotify.get_public_playlist_track_ids(
                         guild_id, link.item_id
                     )
                     for track_id in playlist_ids:
@@ -184,6 +184,23 @@ class MessageProcessor:
                     continue
             except SpotifyClientError as exc:
                 summary.error_count += 1
+                error_str = str(exc)
+                if "403" in error_str:
+                    summary.error_details.append(
+                        "Spotify denied access to a playlist. Your Spotify app is likely in "
+                        "Development Mode, which only allows 25 whitelisted users. Apply for "
+                        "Extended Quota Mode at developer.spotify.com to lift this restriction."
+                    )
+                elif "404" in error_str:
+                    summary.error_details.append(
+                        "A linked playlist or album was not found on Spotify."
+                    )
+                elif "401" in error_str:
+                    summary.error_details.append(
+                        "Spotify authentication failed — try re-running /spotify auth_url."
+                    )
+                else:
+                    summary.error_details.append(f"Spotify error: {error_str}")
                 self._logger.warning(
                     "Failed processing link",
                     extra={
@@ -191,7 +208,7 @@ class MessageProcessor:
                         "message_id": message_id,
                         "link_type": link.link_type.value,
                         "link_id": link.item_id,
-                        "error": str(exc),
+                        "error": error_str,
                     },
                 )
 
@@ -227,6 +244,7 @@ class MessageProcessor:
                 "duplicate_count": summary.duplicate_count,
                 "unmatched_count": summary.unmatched_count,
                 "error_count": summary.error_count,
+                "error_details": summary.error_details,
             },
         )
         self._logger.info(
@@ -286,6 +304,54 @@ class MessageProcessor:
             },
         )
         return inserted
+
+    async def cleanup_expired_tracks(self, guild_id: int) -> int:
+        """Remove tracks that have exceeded the guild's TTL from the playlist and database."""
+        guild_settings = await self._db.get_guild_settings(guild_id)
+        if guild_settings is None or not guild_settings.track_ttl_hours:
+            return 0
+        if not guild_settings.target_playlist_id:
+            return 0
+
+        expired = await self._db.get_expired_track_ids(
+            guild_id, guild_settings.track_ttl_hours
+        )
+        if not expired:
+            return 0
+
+        self._logger.info(
+            "Cleaning up expired tracks",
+            extra={
+                "guild_id": guild_id,
+                "ttl_hours": guild_settings.track_ttl_hours,
+                "expired_count": len(expired),
+            },
+        )
+
+        removed = await self._spotify.remove_tracks_from_playlist(
+            guild_id, guild_settings.target_playlist_id, expired
+        )
+        deleted = await self._db.delete_tracks(guild_id, expired)
+        await self._db.add_audit_log(
+            guild_id=guild_id,
+            actor_user_id=None,
+            action="track_ttl_cleanup",
+            details={
+                "ttl_hours": guild_settings.track_ttl_hours,
+                "expired_count": len(expired),
+                "removed_from_playlist": removed,
+                "deleted_from_db": deleted,
+            },
+        )
+        self._logger.info(
+            "Expired track cleanup complete",
+            extra={
+                "guild_id": guild_id,
+                "removed": removed,
+                "deleted": deleted,
+            },
+        )
+        return removed
 
     async def approve_unmatched(
         self, guild_id: int, unmatched_id: int, reviewer_user_id: int

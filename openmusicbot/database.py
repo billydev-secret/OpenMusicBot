@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +71,22 @@ class Database:
         async with self._lock:
             await conn.executescript(schema_sql)
             await conn.commit()
+            await self._apply_migrations(conn)
+
+    async def _apply_migrations(self, conn: aiosqlite.Connection) -> None:
+        cursor = await conn.execute("SELECT MAX(version) FROM schema_migrations")
+        row = await cursor.fetchone()
+        current_version = row[0] if row and row[0] else 1
+
+        if current_version < 2:
+            await conn.execute(
+                "ALTER TABLE guild_settings ADD COLUMN track_ttl_hours INTEGER"
+            )
+            await conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) "
+                "VALUES (2, CURRENT_TIMESTAMP)"
+            )
+            await conn.commit()
 
     def _require_conn(self) -> aiosqlite.Connection:
         if self._conn is None:
@@ -94,7 +110,8 @@ class Database:
         async with self._lock:
             cursor = await conn.execute(
                 """
-                SELECT guild_id, target_playlist_id, paused, post_summaries, playlist_synced_at
+                SELECT guild_id, target_playlist_id, paused, post_summaries,
+                       playlist_synced_at, track_ttl_hours
                 FROM guild_settings
                 WHERE guild_id = ?
                 """,
@@ -105,12 +122,14 @@ class Database:
         if row is None:
             return None
 
+        raw_ttl = row["track_ttl_hours"]
         return GuildSettings(
             guild_id=row["guild_id"],
             target_playlist_id=row["target_playlist_id"],
             paused=bool(row["paused"]),
             post_summaries=bool(row["post_summaries"]),
             playlist_synced_at=_parse_dt(row["playlist_synced_at"]),
+            track_ttl_hours=int(raw_ttl) if raw_ttl is not None else None,
         )
 
     async def set_playlist(self, guild_id: int, playlist_id: str) -> None:
@@ -577,6 +596,61 @@ class Database:
             "added_tracks": int(row["added_tracks"]),
             "pending_unmatched": int(row["pending_unmatched"]),
         }
+
+    async def set_track_ttl(self, guild_id: int, hours: int | None) -> None:
+        conn = self._require_conn()
+        now = _to_iso(_utcnow())
+        async with self._lock:
+            await conn.execute(
+                """
+                UPDATE guild_settings
+                SET track_ttl_hours = ?, updated_at = ?
+                WHERE guild_id = ?
+                """,
+                (hours, now, guild_id),
+            )
+            await conn.commit()
+
+    async def get_expired_track_ids(self, guild_id: int, ttl_hours: int) -> list[str]:
+        conn = self._require_conn()
+        cutoff = _to_iso(_utcnow() - timedelta(hours=ttl_hours))
+        async with self._lock:
+            cursor = await conn.execute(
+                """
+                SELECT track_id
+                FROM added_tracks
+                WHERE guild_id = ? AND added_at < ?
+                ORDER BY added_at ASC
+                """,
+                (guild_id, cutoff),
+            )
+            rows = await cursor.fetchall()
+        return [str(row["track_id"]) for row in rows]
+
+    async def delete_tracks(self, guild_id: int, track_ids: list[str]) -> int:
+        if not track_ids:
+            return 0
+        conn = self._require_conn()
+        deleted = 0
+        chunk_size = 900
+        async with self._lock:
+            for start in range(0, len(track_ids), chunk_size):
+                chunk = track_ids[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cursor = await conn.execute(
+                    f"DELETE FROM added_tracks WHERE guild_id = ? AND track_id IN ({placeholders})",
+                    [guild_id, *chunk],
+                )
+                deleted += cursor.rowcount
+            await conn.commit()
+        return deleted
+
+    async def get_all_guild_ids(self) -> list[int]:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute("SELECT guild_id FROM guild_settings")
+            rows = await cursor.fetchall()
+        return [int(row["guild_id"]) for row in rows]
 
     def _unmatched_from_row(self, row: aiosqlite.Row) -> UnmatchedItem:
         return UnmatchedItem(

@@ -63,6 +63,7 @@ class GuildSettings:
     paused: bool
     post_summaries: bool
     playlist_synced_at: datetime | None
+    track_ttl_hours: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +107,7 @@ class ProcessingSummary:
     error_count: int = 0
     added_track_ids: list[str] = field(default_factory=list)
     unmatched_ids: list[int] = field(default_factory=list)
+    error_details: list[str] = field(default_factory=list)
 
     def merge(self, other: "ProcessingSummary") -> None:
         self.links_found += other.links_found
@@ -116,6 +118,7 @@ class ProcessingSummary:
         self.error_count += other.error_count
         self.added_track_ids.extend(other.added_track_ids)
         self.unmatched_ids.extend(other.unmatched_ids)
+        self.error_details.extend(other.error_details)
 
     def has_activity(self) -> bool:
         return any(
@@ -136,5 +139,8 @@ class ProcessingSummary:
             parts.append(f"{self.unmatched_count} need review")
         if self.error_count:
             parts.append(f"{self.error_count} failed")
-        return ", ".join(parts) + "."
+        msg = ", ".join(parts) + "."
+        if self.error_details:
+            msg += "\n" + "\n".join(f"⚠ {d}" for d in self.error_details)
+        return msg
 

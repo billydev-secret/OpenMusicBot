@@ -66,6 +66,22 @@ def setup_logging(level: str = "INFO") -> None:
     root_logger.addHandler(handler)
 
 
+class _PrettyFormatter(logging.Formatter):
+    """Human-readable formatter that appends extra fields to each line."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        result = super().format(record)
+        extras = {
+            k: v
+            for k, v in record.__dict__.items()
+            if k not in _RESERVED_ATTRS and not k.startswith("_")
+        }
+        if extras:
+            extra_str = " ".join(f"{k}={v!r}" for k, v in extras.items())
+            result = f"{result} [{extra_str}]"
+        return result
+
+
 def setup_pretty_logging(level: str = "INFO") -> None:
     """Configure root logging with a human-readable format."""
 
@@ -75,7 +91,7 @@ def setup_pretty_logging(level: str = "INFO") -> None:
 
     handler = logging.StreamHandler()
     handler.setFormatter(
-        logging.Formatter(
+        _PrettyFormatter(
             fmt="%(asctime)s %(levelname)-8s %(name)s %(message)s",
             datefmt="%Y-%m-%d %H:%M:%S",
         )
