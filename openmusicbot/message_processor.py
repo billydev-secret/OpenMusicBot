@@ -339,13 +339,29 @@ class MessageProcessor:
         total_removed = 0
         total_deleted = 0
         for playlist_id, track_ids in by_playlist.items():
-            if playlist_id:
+            if not playlist_id:
+                # Tracks with empty playlist_id from migration; just purge from DB
+                deleted = await self._db.delete_tracks(guild_id, playlist_id, track_ids)
+                total_deleted += deleted
+                continue
+            try:
                 removed = await self._spotify.remove_tracks_from_playlist(
                     guild_id, playlist_id, track_ids
                 )
                 total_removed += removed
-            deleted = await self._db.delete_tracks(guild_id, playlist_id, track_ids)
-            total_deleted += deleted
+                deleted = await self._db.delete_tracks(guild_id, playlist_id, track_ids)
+                total_deleted += deleted
+            except SpotifyClientError as exc:
+                self._logger.warning(
+                    "Failed to remove expired tracks from playlist; "
+                    "will retry next cycle. Re-run /spotify auth_url if this persists.",
+                    extra={
+                        "guild_id": guild_id,
+                        "playlist_id": playlist_id,
+                        "track_count": len(track_ids),
+                        "error": str(exc),
+                    },
+                )
 
         await self._db.add_audit_log(
             guild_id=guild_id,
