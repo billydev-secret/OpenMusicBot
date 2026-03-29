@@ -138,9 +138,9 @@ class MusicBot(commands.Bot):
         if not self._ttl_cleanup_loop.is_running():
             self._ttl_cleanup_loop.start()
 
-    @tasks.loop(minutes=15)
+    @tasks.loop(hours=24)
     async def _ttl_cleanup_loop(self) -> None:
-        """Periodically remove expired tracks from all guilds."""
+        """Daily removal of expired tracks from all guilds."""
         try:
             guild_ids = await self._db.get_all_guild_ids()
             for guild_id in guild_ids:
@@ -217,13 +217,35 @@ class MusicBot(commands.Bot):
             return
         if not message.content:
             return
-        if not isinstance(message.channel, discord.TextChannel):
+
+        channel = message.channel
+        # Accept text channels, threads, and forum posts
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
             return
 
         guild_id = message.guild.id
-        channel_id = message.channel.id
+        channel_id = channel.id
+
+        # Check if this channel/thread is watched, or its parent channel is
         is_watched = await self._db.is_watched_channel(guild_id, channel_id)
+        parent_channel_id: int | None = None
+        if not is_watched and isinstance(channel, discord.Thread) and channel.parent_id:
+            parent_channel_id = channel.parent_id
+            is_watched = await self._db.is_watched_channel(guild_id, parent_channel_id)
+
         if not is_watched:
+            return
+
+        # Resolve target playlist: thread-specific > parent channel > guild default
+        target_playlist_id = await self._db.get_watched_channel_playlist(guild_id, channel_id)
+        if not target_playlist_id and parent_channel_id:
+            target_playlist_id = await self._db.get_watched_channel_playlist(guild_id, parent_channel_id)
+        if not target_playlist_id:
+            guild_settings = await self._db.get_guild_settings(guild_id)
+            if guild_settings:
+                target_playlist_id = guild_settings.target_playlist_id
+
+        if not target_playlist_id:
             return
 
         self._logger.info(
@@ -233,6 +255,7 @@ class MusicBot(commands.Bot):
                 "channel_id": channel_id,
                 "message_id": message.id,
                 "author_id": message.author.id,
+                "is_thread": isinstance(channel, discord.Thread),
             },
         )
         try:
@@ -243,6 +266,7 @@ class MusicBot(commands.Bot):
                 content=message.content,
                 source="live",
                 actor_user_id=message.author.id,
+                target_playlist_id=target_playlist_id,
             )
             guild_settings = await self._db.get_guild_settings(guild_id)
             if (
@@ -287,10 +311,11 @@ class MusicBot(commands.Bot):
         self,
         *,
         guild: discord.Guild,
-        channel: discord.TextChannel,
+        channel: discord.TextChannel | discord.Thread,
         limit: int,
         actor_user_id: int,
         source: str,
+        target_playlist_id: str | None = None,
     ) -> tuple[int, ProcessingSummary]:
         self._logger.info(
             "Starting channel history scan",
@@ -318,6 +343,7 @@ class MusicBot(commands.Bot):
                 content=message.content,
                 source=source,
                 actor_user_id=actor_user_id,
+                target_playlist_id=target_playlist_id,
             )
             aggregate.merge(summary)
 
@@ -342,10 +368,16 @@ class MusicBot(commands.Bot):
             description="Manage watched channels.",
         )
 
-        @watch_group.command(name="add", description="Add a text channel to watch.")
+        @watch_group.command(name="add", description="Add a channel or forum to watch.")
+        @app_commands.describe(
+            channel="The text channel or forum to watch",
+            playlist_url="Optional: Spotify playlist URL for this channel (overrides guild default)",
+        )
         @app_commands.default_permissions(manage_guild=True)
         async def watch_add(
-            interaction: discord.Interaction, channel: discord.TextChannel
+            interaction: discord.Interaction,
+            channel: discord.TextChannel | discord.ForumChannel,
+            playlist_url: str | None = None,
         ) -> None:
             guild = _require_guild(interaction)
             if guild is None:
@@ -362,20 +394,35 @@ class MusicBot(commands.Bot):
                 )
                 return
 
+            playlist_id: str | None = None
+            if playlist_url:
+                playlist_id = parse_spotify_playlist_id(playlist_url)
+                if not playlist_id:
+                    await _send_response(
+                        interaction,
+                        "That does not look like a valid Spotify playlist URL.",
+                    )
+                    return
+
             await self._db.ensure_guild(guild.id, self._settings.default_post_summaries)
-            await self._db.add_watched_channel(guild.id, channel.id)
+            await self._db.add_watched_channel(guild.id, channel.id, target_playlist_id=playlist_id)
             await self._db.add_audit_log(
                 guild.id,
                 interaction.user.id,
                 "watch_add",
-                {"channel_id": channel.id},
+                {"channel_id": channel.id, "playlist_id": playlist_id},
             )
-            await _send_response(interaction, f"Now watching {channel.mention}.")
+            playlist_note = f" → playlist `{playlist_id}`" if playlist_id else ""
+            channel_type = "forum" if isinstance(channel, discord.ForumChannel) else "channel"
+            await _send_response(
+                interaction,
+                f"Now watching {channel_type} {channel.mention}{playlist_note}. Threads are auto-monitored.",
+            )
 
-        @watch_group.command(name="remove", description="Remove a watched text channel.")
+        @watch_group.command(name="remove", description="Remove a watched channel or forum.")
         @app_commands.default_permissions(manage_guild=True)
         async def watch_remove(
-            interaction: discord.Interaction, channel: discord.TextChannel
+            interaction: discord.Interaction, channel: discord.TextChannel | discord.ForumChannel
         ) -> None:
             guild = _require_guild(interaction)
             if guild is None:
@@ -406,13 +453,19 @@ class MusicBot(commands.Bot):
                 await _send_response(interaction, "This command can only be used in a server.")
                 return
 
-            channel_ids = await self._db.list_watched_channels(guild.id)
-            if not channel_ids:
+            watched = await self._db.list_watched_channels(guild.id)
+            if not watched:
                 await _send_response(interaction, "No watched channels configured.")
                 return
 
-            lines = [f"- <#{channel_id}>" for channel_id in channel_ids]
-            await _send_response(interaction, "Watched channels:\n" + "\n".join(lines))
+            lines: list[str] = []
+            for wc in watched:
+                playlist_note = f" → `{wc.target_playlist_id}`" if wc.target_playlist_id else " → (guild default)"
+                lines.append(f"- <#{wc.channel_id}>{playlist_note}")
+            await _send_response(
+                interaction,
+                "Watched channels (threads/forum posts auto-monitored):\n" + "\n".join(lines),
+            )
 
         self.tree.add_command(watch_group)
 
@@ -546,6 +599,39 @@ class MusicBot(commands.Bot):
             else:
                 await _send_response(interaction, "Track TTL disabled. Tracks stay forever.")
 
+        @playlist_group.command(
+            name="cleanup",
+            description="Remove expired tracks now (requires TTL to be set).",
+        )
+        @app_commands.default_permissions(manage_guild=True)
+        async def playlist_cleanup(interaction: discord.Interaction) -> None:
+            guild = _require_guild(interaction)
+            if guild is None:
+                await _send_response(interaction, "This command can only be used in a server.")
+                return
+            if not _is_manage_guild(interaction):
+                await _send_response(
+                    interaction, "You need Manage Server permission for this command."
+                )
+                return
+
+            guild_settings = await self._db.get_guild_settings(guild.id)
+            if not guild_settings or not guild_settings.track_ttl_hours:
+                await _send_response(interaction, "No track TTL is configured. Use `/playlist ttl` first.")
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            try:
+                removed = await self._processor.cleanup_expired_tracks(guild.id)
+            except SpotifyClientError as exc:
+                await _send_response(interaction, f"Cleanup failed: {exc}")
+                return
+
+            if removed:
+                await _send_response(interaction, f"Removed **{removed}** expired track(s).")
+            else:
+                await _send_response(interaction, "No expired tracks found.")
+
         self.tree.add_command(playlist_group)
 
         sync_group = app_commands.Group(
@@ -582,10 +668,32 @@ class MusicBot(commands.Bot):
 
             aggregate = ProcessingSummary()
             scanned = 0
-            for channel_id in watched:
-                channel = guild.get_channel(channel_id)
-                if not isinstance(channel, discord.TextChannel):
+            for wc in watched:
+                channel = guild.get_channel(wc.channel_id) or guild.get_thread(wc.channel_id)
+                if not isinstance(channel, (discord.TextChannel, discord.ForumChannel, discord.Thread)):
                     continue
+
+                # For forum channels, scan all visible threads
+                if isinstance(channel, discord.ForumChannel):
+                    for thread in channel.threads:
+                        try:
+                            thread_scanned, thread_summary = await self._scan_channel_history(
+                                guild=guild,
+                                channel=thread,
+                                limit=capped_limit,
+                                actor_user_id=interaction.user.id,
+                                source="sync_history",
+                                target_playlist_id=wc.target_playlist_id,
+                            )
+                            scanned += thread_scanned
+                            aggregate.merge(thread_summary)
+                        except discord.Forbidden:
+                            self._logger.warning(
+                                "Missing history permissions during forum thread sync",
+                                extra={"guild_id": guild.id, "channel_id": wc.channel_id, "thread_id": thread.id},
+                            )
+                    continue
+
                 try:
                     channel_scanned, channel_summary = await self._scan_channel_history(
                         guild=guild,
@@ -593,13 +701,14 @@ class MusicBot(commands.Bot):
                         limit=capped_limit,
                         actor_user_id=interaction.user.id,
                         source="sync_history",
+                        target_playlist_id=wc.target_playlist_id,
                     )
                     scanned += channel_scanned
                     aggregate.merge(channel_summary)
                 except discord.Forbidden:
                     self._logger.warning(
                         "Missing history permissions during sync",
-                        extra={"guild_id": guild.id, "channel_id": channel_id},
+                        extra={"guild_id": guild.id, "channel_id": wc.channel_id},
                     )
 
             await self._db.add_audit_log(
@@ -634,7 +743,7 @@ class MusicBot(commands.Bot):
         @app_commands.default_permissions(manage_guild=True)
         async def sync_channel(
             interaction: discord.Interaction,
-            channel: discord.TextChannel,
+            channel: discord.TextChannel | discord.ForumChannel,
             limit: app_commands.Range[int, 1, 5000],
         ) -> None:
             guild = _require_guild(interaction)
@@ -650,22 +759,47 @@ class MusicBot(commands.Bot):
                 await _send_response(interaction, "That channel must be in this server.")
                 return
 
+            # Resolve per-channel playlist
+            channel_playlist = await self._db.get_watched_channel_playlist(guild.id, channel.id)
+
             capped_limit = min(int(limit), self._settings.sync_history_max)
             await interaction.response.defer(ephemeral=True, thinking=True)
-            try:
-                scanned, aggregate = await self._scan_channel_history(
-                    guild=guild,
-                    channel=channel,
-                    limit=capped_limit,
-                    actor_user_id=interaction.user.id,
-                    source="sync_channel",
-                )
-            except discord.Forbidden:
-                await _send_response(
-                    interaction,
-                    "I cannot read that channel history. Check View Channel and Read Message History permissions.",
-                )
-                return
+
+            scanned = 0
+            aggregate = ProcessingSummary()
+
+            # For forum channels, scan all visible threads
+            if isinstance(channel, discord.ForumChannel):
+                for thread in channel.threads:
+                    try:
+                        thread_scanned, thread_summary = await self._scan_channel_history(
+                            guild=guild,
+                            channel=thread,
+                            limit=capped_limit,
+                            actor_user_id=interaction.user.id,
+                            source="sync_channel",
+                            target_playlist_id=channel_playlist,
+                        )
+                        scanned += thread_scanned
+                        aggregate.merge(thread_summary)
+                    except discord.Forbidden:
+                        pass
+            else:
+                try:
+                    scanned, aggregate = await self._scan_channel_history(
+                        guild=guild,
+                        channel=channel,
+                        limit=capped_limit,
+                        actor_user_id=interaction.user.id,
+                        source="sync_channel",
+                        target_playlist_id=channel_playlist,
+                    )
+                except discord.Forbidden:
+                    await _send_response(
+                        interaction,
+                        "I cannot read that channel history. Check View Channel and Read Message History permissions.",
+                    )
+                    return
 
             await self._db.add_audit_log(
                 guild.id,
@@ -841,7 +975,11 @@ class MusicBot(commands.Bot):
             ttl_text = "Off"
             if guild_settings and guild_settings.track_ttl_hours:
                 ttl_text = f"{guild_settings.track_ttl_hours}h"
-            watched_list = ", ".join(f"<#{channel_id}>" for channel_id in watched) or "(none)"
+            watched_lines: list[str] = []
+            for wc in watched:
+                playlist_note = f" → `{wc.target_playlist_id}`" if wc.target_playlist_id else ""
+                watched_lines.append(f"<#{wc.channel_id}>{playlist_note}")
+            watched_list = ", ".join(watched_lines) or "(none)"
 
             await _send_response(
                 interaction,
@@ -849,7 +987,7 @@ class MusicBot(commands.Bot):
                     f"Paused: {pause_state}\n"
                     f"Summary posts: {post_summaries}\n"
                     f"Track TTL: {ttl_text}\n"
-                    f"Target playlist: {playlist_text}\n"
+                    f"Default playlist: {playlist_text}\n"
                     f"Watched channels: {watched_list}\n"
                     f"Processed messages: {counters['processed_messages']}\n"
                     f"Tracked playlist items: {counters['added_tracks']}\n"
@@ -863,9 +1001,9 @@ class MusicBot(commands.Bot):
             help_text = (
                 "**OpenMusicBot Help**\n\n"
                 "**Admin commands (Manage Server required):**\n"
-                "- `/watch add <channel>`: Start watching a channel for links.\n"
-                "- `/watch remove <channel>`: Stop watching a channel.\n"
-                "- `/playlist set <spotify_playlist_url>`: Set target playlist.\n"
+                "- `/watch add <channel> [playlist_url]`: Watch a channel/forum. Threads auto-monitored. Optional per-channel playlist.\n"
+                "- `/watch remove <channel>`: Stop watching a channel/forum.\n"
+                "- `/playlist set <spotify_playlist_url>`: Set default guild playlist.\n"
                 "- `/sync history <limit>`: Backfill watched channels.\n"
                 "- `/sync channel <channel> <limit>`: Backfill one channel.\n"
                 "- `/unmatched approve <id>`: Approve low-confidence match.\n"
@@ -873,6 +1011,7 @@ class MusicBot(commands.Bot):
                 "- `/pause`: Pause automatic processing.\n"
                 "- `/resume`: Resume automatic processing.\n"
                 "- `/playlist ttl <hours>`: Set track expiry time (0 = off).\n"
+                "- `/playlist cleanup`: Remove expired tracks now.\n"
                 "- `/summary set <enabled>`: Enable/disable auto summary posts.\n"
                 "- `/spotify auth_url [open_browser]`: Generate Spotify auth URL.\n"
                 "- `/spotify auth_finish <code_or_redirect_url> [state]`: Save Spotify token.\n\n"

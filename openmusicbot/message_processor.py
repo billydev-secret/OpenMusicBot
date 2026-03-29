@@ -33,6 +33,7 @@ class MessageProcessor:
         self._youtube = youtube
         self._settings = settings
         self._logger = logging.getLogger("openmusicbot.processor")
+        self._playlist_synced_at: dict[tuple[int, str], datetime] = {}
 
     async def process_message(
         self,
@@ -42,6 +43,7 @@ class MessageProcessor:
         content: str,
         source: str,
         actor_user_id: int | None,
+        target_playlist_id: str | None = None,
     ) -> ProcessingSummary:
         summary = ProcessingSummary()
         self._logger.info(
@@ -80,7 +82,10 @@ class MessageProcessor:
             )
             return summary
 
-        if not guild_settings.target_playlist_id:
+        # Resolve playlist: explicit parameter > per-channel > guild default
+        if not target_playlist_id:
+            target_playlist_id = await self._db.resolve_target_playlist(guild_id, channel_id)
+        if not target_playlist_id:
             summary.skipped_count += 1
             self._logger.info(
                 "Skipping message because target playlist is not configured",
@@ -106,7 +111,7 @@ class MessageProcessor:
 
         try:
             await self.sync_playlist_cache(
-                guild_id, guild_settings.target_playlist_id, force=False
+                guild_id, target_playlist_id, force=False
             )
         except Exception as exc:  # noqa: BLE001
             self._logger.warning(
@@ -213,17 +218,17 @@ class MessageProcessor:
                 )
 
         new_tracks, existing_tracks = await self._db.partition_tracks(
-            guild_id, candidate_track_ids
+            guild_id, target_playlist_id, candidate_track_ids
         )
         summary.duplicate_count += len(existing_tracks)
 
         if new_tracks:
             added = await self._spotify.add_tracks_to_playlist(
-                guild_id, guild_settings.target_playlist_id, new_tracks
+                guild_id, target_playlist_id, new_tracks
             )
             if added:
                 inserted = await self._db.insert_added_tracks(
-                    guild_id, new_tracks[:added], source=source, message_id=message_id
+                    guild_id, target_playlist_id, new_tracks[:added], source=source, message_id=message_id
                 )
                 summary.added_count += inserted
                 summary.added_track_ids.extend(new_tracks[:inserted])
@@ -264,15 +269,13 @@ class MessageProcessor:
     async def sync_playlist_cache(
         self, guild_id: int, playlist_id: str, force: bool
     ) -> int:
-        guild_settings = await self._db.get_guild_settings(guild_id)
-        if guild_settings is None:
-            return 0
-
         now = datetime.now(timezone.utc)
+        cache_key = (guild_id, playlist_id)
+        last_synced = self._playlist_synced_at.get(cache_key)
         if (
             not force
-            and guild_settings.playlist_synced_at is not None
-            and (now - guild_settings.playlist_synced_at) < self.PLAYLIST_SYNC_INTERVAL
+            and last_synced is not None
+            and (now - last_synced) < self.PLAYLIST_SYNC_INTERVAL
         ):
             self._logger.info(
                 "Skipping playlist cache sync; interval not elapsed",
@@ -289,11 +292,12 @@ class MessageProcessor:
         )
         inserted = await self._db.insert_added_tracks(
             guild_id=guild_id,
+            playlist_id=playlist_id,
             track_ids=existing_track_ids,
             source="playlist_sync",
             message_id=None,
         )
-        await self._db.update_playlist_sync_time(guild_id, now)
+        self._playlist_synced_at[cache_key] = now
         self._logger.info(
             "Playlist cache sync complete",
             extra={
@@ -306,11 +310,9 @@ class MessageProcessor:
         return inserted
 
     async def cleanup_expired_tracks(self, guild_id: int) -> int:
-        """Remove tracks that have exceeded the guild's TTL from the playlist and database."""
+        """Remove tracks that have exceeded the guild's TTL from all playlists and database."""
         guild_settings = await self._db.get_guild_settings(guild_id)
         if guild_settings is None or not guild_settings.track_ttl_hours:
-            return 0
-        if not guild_settings.target_playlist_id:
             return 0
 
         expired = await self._db.get_expired_track_ids(
@@ -319,19 +321,32 @@ class MessageProcessor:
         if not expired:
             return 0
 
+        # Group by playlist_id
+        by_playlist: dict[str, list[str]] = {}
+        for playlist_id, track_id in expired:
+            by_playlist.setdefault(playlist_id, []).append(track_id)
+
         self._logger.info(
             "Cleaning up expired tracks",
             extra={
                 "guild_id": guild_id,
                 "ttl_hours": guild_settings.track_ttl_hours,
                 "expired_count": len(expired),
+                "playlist_count": len(by_playlist),
             },
         )
 
-        removed = await self._spotify.remove_tracks_from_playlist(
-            guild_id, guild_settings.target_playlist_id, expired
-        )
-        deleted = await self._db.delete_tracks(guild_id, expired)
+        total_removed = 0
+        total_deleted = 0
+        for playlist_id, track_ids in by_playlist.items():
+            if playlist_id:
+                removed = await self._spotify.remove_tracks_from_playlist(
+                    guild_id, playlist_id, track_ids
+                )
+                total_removed += removed
+            deleted = await self._db.delete_tracks(guild_id, playlist_id, track_ids)
+            total_deleted += deleted
+
         await self._db.add_audit_log(
             guild_id=guild_id,
             actor_user_id=None,
@@ -339,19 +354,19 @@ class MessageProcessor:
             details={
                 "ttl_hours": guild_settings.track_ttl_hours,
                 "expired_count": len(expired),
-                "removed_from_playlist": removed,
-                "deleted_from_db": deleted,
+                "removed_from_playlists": total_removed,
+                "deleted_from_db": total_deleted,
             },
         )
         self._logger.info(
             "Expired track cleanup complete",
             extra={
                 "guild_id": guild_id,
-                "removed": removed,
-                "deleted": deleted,
+                "removed": total_removed,
+                "deleted": total_deleted,
             },
         )
-        return removed
+        return total_removed
 
     async def approve_unmatched(
         self, guild_id: int, unmatched_id: int, reviewer_user_id: int
@@ -370,8 +385,15 @@ class MessageProcessor:
         if item.status != "pending":
             raise ProcessorError(f"Unmatched item {unmatched_id} is already {item.status}")
 
-        guild_settings = await self._db.get_guild_settings(guild_id)
-        if guild_settings is None or not guild_settings.target_playlist_id:
+        # Resolve target playlist from the item's channel, fall back to guild default
+        target_playlist_id: str | None = None
+        if item.channel_id:
+            target_playlist_id = await self._db.resolve_target_playlist(guild_id, item.channel_id)
+        if not target_playlist_id:
+            guild_settings = await self._db.get_guild_settings(guild_id)
+            if guild_settings:
+                target_playlist_id = guild_settings.target_playlist_id
+        if not target_playlist_id:
             raise ProcessorError("No target playlist configured for this guild")
 
         track_id = item.candidate_track_id
@@ -384,9 +406,9 @@ class MessageProcessor:
             track_id = match_track_id
 
         await self.sync_playlist_cache(
-            guild_id=guild_id, playlist_id=guild_settings.target_playlist_id, force=False
+            guild_id=guild_id, playlist_id=target_playlist_id, force=False
         )
-        new_tracks, existing = await self._db.partition_tracks(guild_id, [track_id])
+        new_tracks, existing = await self._db.partition_tracks(guild_id, target_playlist_id, [track_id])
         if existing:
             await self._db.set_unmatched_status(
                 guild_id, unmatched_id, status="approved", reviewed_by=reviewer_user_id
@@ -404,10 +426,11 @@ class MessageProcessor:
             return f"Item #{unmatched_id} matched an existing playlist track and was marked approved."
 
         await self._spotify.add_tracks_to_playlist(
-            guild_id, guild_settings.target_playlist_id, [track_id]
+            guild_id, target_playlist_id, [track_id]
         )
         await self._db.insert_added_tracks(
             guild_id=guild_id,
+            playlist_id=target_playlist_id,
             track_ids=[track_id],
             source="unmatched_approval",
             message_id=item.message_id,

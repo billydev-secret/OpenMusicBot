@@ -57,6 +57,13 @@ class MatchDecision:
 
 
 @dataclass(frozen=True, slots=True)
+class WatchedChannel:
+    guild_id: int
+    channel_id: int
+    target_playlist_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class GuildSettings:
     guild_id: int
     target_playlist_id: str | None

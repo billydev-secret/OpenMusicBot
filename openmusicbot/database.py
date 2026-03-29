@@ -8,7 +8,7 @@ from typing import Any
 
 import aiosqlite
 
-from .models import GuildSettings, SpotifyToken, UnmatchedItem
+from .models import GuildSettings, SpotifyToken, UnmatchedItem, WatchedChannel
 
 
 def _utcnow() -> datetime:
@@ -85,6 +85,46 @@ class Database:
             await conn.execute(
                 "INSERT INTO schema_migrations (version, applied_at) "
                 "VALUES (2, CURRENT_TIMESTAMP)"
+            )
+            await conn.commit()
+            current_version = 2
+
+        if current_version < 3:
+            # Per-channel target playlist
+            await conn.execute(
+                "ALTER TABLE watched_channels ADD COLUMN target_playlist_id TEXT"
+            )
+            # Rebuild added_tracks with playlist_id in PK for per-playlist dedup
+            await conn.execute(
+                """
+                CREATE TABLE added_tracks_v2 (
+                    guild_id INTEGER NOT NULL,
+                    playlist_id TEXT NOT NULL,
+                    track_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    message_id INTEGER,
+                    added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (guild_id, playlist_id, track_id),
+                    FOREIGN KEY (guild_id) REFERENCES guild_settings (guild_id) ON DELETE CASCADE
+                )
+                """
+            )
+            await conn.execute(
+                """
+                INSERT INTO added_tracks_v2 (guild_id, playlist_id, track_id, source, message_id, added_at)
+                SELECT at.guild_id, COALESCE(gs.target_playlist_id, ''), at.track_id, at.source, at.message_id, at.added_at
+                FROM added_tracks at
+                LEFT JOIN guild_settings gs ON at.guild_id = gs.guild_id
+                """
+            )
+            await conn.execute("DROP TABLE added_tracks")
+            await conn.execute("ALTER TABLE added_tracks_v2 RENAME TO added_tracks")
+            await conn.execute(
+                "CREATE INDEX idx_added_tracks_guild ON added_tracks (guild_id, playlist_id, added_at DESC)"
+            )
+            await conn.execute(
+                "INSERT INTO schema_migrations (version, applied_at) "
+                "VALUES (3, CURRENT_TIMESTAMP)"
             )
             await conn.commit()
 
@@ -189,15 +229,19 @@ class Database:
             )
             await conn.commit()
 
-    async def add_watched_channel(self, guild_id: int, channel_id: int) -> None:
+    async def add_watched_channel(
+        self, guild_id: int, channel_id: int, target_playlist_id: str | None = None
+    ) -> None:
         conn = self._require_conn()
         async with self._lock:
             await conn.execute(
                 """
-                INSERT OR IGNORE INTO watched_channels (guild_id, channel_id)
-                VALUES (?, ?)
+                INSERT INTO watched_channels (guild_id, channel_id, target_playlist_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
+                    target_playlist_id = excluded.target_playlist_id
                 """,
-                (guild_id, channel_id),
+                (guild_id, channel_id, target_playlist_id),
             )
             await conn.commit()
 
@@ -214,12 +258,12 @@ class Database:
             await conn.commit()
             return cursor.rowcount > 0
 
-    async def list_watched_channels(self, guild_id: int) -> list[int]:
+    async def list_watched_channels(self, guild_id: int) -> list[WatchedChannel]:
         conn = self._require_conn()
         async with self._lock:
             cursor = await conn.execute(
                 """
-                SELECT channel_id
+                SELECT guild_id, channel_id, target_playlist_id
                 FROM watched_channels
                 WHERE guild_id = ?
                 ORDER BY channel_id ASC
@@ -227,7 +271,45 @@ class Database:
                 (guild_id,),
             )
             rows = await cursor.fetchall()
-        return [int(row["channel_id"]) for row in rows]
+        return [
+            WatchedChannel(
+                guild_id=int(row["guild_id"]),
+                channel_id=int(row["channel_id"]),
+                target_playlist_id=row["target_playlist_id"],
+            )
+            for row in rows
+        ]
+
+    async def get_watched_channel_playlist(
+        self, guild_id: int, channel_id: int
+    ) -> str | None:
+        conn = self._require_conn()
+        async with self._lock:
+            cursor = await conn.execute(
+                """
+                SELECT target_playlist_id
+                FROM watched_channels
+                WHERE guild_id = ? AND channel_id = ?
+                LIMIT 1
+                """,
+                (guild_id, channel_id),
+            )
+            row = await cursor.fetchone()
+        if row is None:
+            return None
+        return row["target_playlist_id"]
+
+    async def resolve_target_playlist(
+        self, guild_id: int, channel_id: int
+    ) -> str | None:
+        """Resolve playlist for a channel: per-channel override > guild default."""
+        channel_playlist = await self.get_watched_channel_playlist(guild_id, channel_id)
+        if channel_playlist:
+            return channel_playlist
+        settings = await self.get_guild_settings(guild_id)
+        if settings:
+            return settings.target_playlist_id
+        return None
 
     async def is_watched_channel(self, guild_id: int, channel_id: int) -> bool:
         conn = self._require_conn()
@@ -274,7 +356,7 @@ class Database:
             await conn.commit()
 
     async def partition_tracks(
-        self, guild_id: int, track_ids: list[str]
+        self, guild_id: int, playlist_id: str, track_ids: list[str]
     ) -> tuple[list[str], list[str]]:
         if not track_ids:
             return [], []
@@ -289,9 +371,9 @@ class Database:
                 placeholders = ",".join("?" for _ in chunk)
                 query = (
                     "SELECT track_id FROM added_tracks "
-                    f"WHERE guild_id = ? AND track_id IN ({placeholders})"
+                    f"WHERE guild_id = ? AND playlist_id = ? AND track_id IN ({placeholders})"
                 )
-                params: list[Any] = [guild_id, *chunk]
+                params: list[Any] = [guild_id, playlist_id, *chunk]
                 cursor = await conn.execute(query, params)
                 rows = await cursor.fetchall()
                 for row in rows:
@@ -302,7 +384,7 @@ class Database:
         return new_tracks, existing_tracks
 
     async def insert_added_tracks(
-        self, guild_id: int, track_ids: list[str], source: str, message_id: int | None
+        self, guild_id: int, playlist_id: str, track_ids: list[str], source: str, message_id: int | None
     ) -> int:
         if not track_ids:
             return 0
@@ -313,10 +395,10 @@ class Database:
             for track_id in track_ids:
                 cursor = await conn.execute(
                     """
-                    INSERT OR IGNORE INTO added_tracks (guild_id, track_id, source, message_id)
-                    VALUES (?, ?, ?, ?)
+                    INSERT OR IGNORE INTO added_tracks (guild_id, playlist_id, track_id, source, message_id)
+                    VALUES (?, ?, ?, ?, ?)
                     """,
-                    (guild_id, track_id, source, message_id),
+                    (guild_id, playlist_id, track_id, source, message_id),
                 )
                 if cursor.rowcount > 0:
                     inserted += 1
@@ -611,13 +693,16 @@ class Database:
             )
             await conn.commit()
 
-    async def get_expired_track_ids(self, guild_id: int, ttl_hours: int) -> list[str]:
+    async def get_expired_track_ids(
+        self, guild_id: int, ttl_hours: int
+    ) -> list[tuple[str, str]]:
+        """Return (playlist_id, track_id) pairs for expired tracks."""
         conn = self._require_conn()
         cutoff = _to_iso(_utcnow() - timedelta(hours=ttl_hours))
         async with self._lock:
             cursor = await conn.execute(
                 """
-                SELECT track_id
+                SELECT playlist_id, track_id
                 FROM added_tracks
                 WHERE guild_id = ? AND added_at < ?
                 ORDER BY added_at ASC
@@ -625,9 +710,11 @@ class Database:
                 (guild_id, cutoff),
             )
             rows = await cursor.fetchall()
-        return [str(row["track_id"]) for row in rows]
+        return [(str(row["playlist_id"]), str(row["track_id"])) for row in rows]
 
-    async def delete_tracks(self, guild_id: int, track_ids: list[str]) -> int:
+    async def delete_tracks(
+        self, guild_id: int, playlist_id: str, track_ids: list[str]
+    ) -> int:
         if not track_ids:
             return 0
         conn = self._require_conn()
@@ -638,8 +725,8 @@ class Database:
                 chunk = track_ids[start : start + chunk_size]
                 placeholders = ",".join("?" for _ in chunk)
                 cursor = await conn.execute(
-                    f"DELETE FROM added_tracks WHERE guild_id = ? AND track_id IN ({placeholders})",
-                    [guild_id, *chunk],
+                    f"DELETE FROM added_tracks WHERE guild_id = ? AND playlist_id = ? AND track_id IN ({placeholders})",
+                    [guild_id, playlist_id, *chunk],
                 )
                 deleted += cursor.rowcount
             await conn.commit()
